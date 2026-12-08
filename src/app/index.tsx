@@ -1,4 +1,3 @@
-// 1. Polyfill wajib untuk MQTT di React Native (Harus di paling atas)
 import { Buffer } from 'buffer';
 import process from 'process';
 global.Buffer = Buffer;
@@ -11,57 +10,60 @@ import {
   View,
   ScrollView,
   Switch,
-  SafeAreaView,
+  TouchableOpacity,
   StatusBar,
 } from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
+import { LinearGradient } from 'expo-linear-gradient';
+import Svg, { Circle, Defs, LinearGradient as SvgGradient, Stop } from 'react-native-svg';
 import mqtt, { MqttClient } from 'mqtt';
 import {
+  Bell,
   Wind,
-  Thermometer,
+  Activity,
   Droplets,
-  AlertTriangle,
+  Flame,
+  BrainCircuit,
   Wifi,
   WifiOff,
-  Fan,
-  Activity,
+  Star,
+  Cpu,
+  Archive,
+  BellRing,
+  UserRound,
+  CircleGauge,
 } from 'lucide-react-native';
 
-// Struktur data JSON yang dikirim dari ESP32
 interface SensorData {
-  device: string;
   co_raw: number;
-  co_volt: number;
+  pm25: number;
   temperature: number;
   humidity: number;
-  // Siap untuk sensor tambahan nanti:
-  tvoc_raw?: number;
-  lpg_raw?: number;
-  pm25?: number;
+  alcohol: number;
+  flammable: number;
 }
 
 export default function AirQualityDashboard() {
   const [client, setClient] = useState<MqttClient | null>(null);
   const [isConnected, setIsConnected] = useState<boolean>(false);
-  
-  // State data sensor
+
   const [sensorData, setSensorData] = useState<SensorData>({
-    device: 'esp32_workshop_01',
-    co_raw: 0,
-    co_volt: 0,
-    temperature: 0,
-    humidity: 0,
+    co_raw: 120,
+    pm25: 18,
+    temperature: 28.5,
+    humidity: 62,
+    alcohol: 45,
+    flammable: 30,
   });
 
-  // State kontrol Exhaust Fan
   const [isAutoMode, setIsAutoMode] = useState<boolean>(true);
-  const [manualFanState, setManualFanState] = useState<boolean>(false);
+  const [fanState, setFanState] = useState<boolean>(false);
+  const [activeTab, setActiveTab] = useState<'home' | 'sensor' | 'riwayat' | 'notifikasi' | 'pengaturan'>('home');
 
-  // Topik MQTT (Harus sama dengan kode di ESP32)
   const TOPIC_SENSOR = 'workshop/fab/air_quality';
   const TOPIC_CONTROL = 'workshop/fab/exhaust_control';
 
   useEffect(() => {
-    // Hubungkan ke HiveMQ via Secure WebSocket (WSS) port 8884
     const brokerUrl = 'wss://broker.hivemq.com:8884/mqtt';
     const mqttClient = mqtt.connect(brokerUrl, {
       clientId: 'MobileApp_' + Math.random().toString(16).substring(2, 8),
@@ -71,32 +73,22 @@ export default function AirQualityDashboard() {
 
     mqttClient.on('connect', () => {
       setIsConnected(true);
-      mqttClient.subscribe(TOPIC_SENSOR, (err) => {
-        if (!err) {
-          console.log('Berhasil subscribe ke topik sensor');
-        }
-      });
+      mqttClient.subscribe(TOPIC_SENSOR);
     });
 
     mqttClient.on('message', (topic, message) => {
       if (topic === TOPIC_SENSOR) {
         try {
-          const parsed: SensorData = JSON.parse(message.toString());
+          const parsed = JSON.parse(message.toString());
           setSensorData((prev) => ({ ...prev, ...parsed }));
         } catch (error) {
-          console.error('Gagal parsing JSON:', error);
+          console.error('Error parsing JSON:', error);
         }
       }
     });
 
-    mqttClient.on('close', () => {
-      setIsConnected(false);
-    });
-
-    mqttClient.on('error', (err) => {
-      console.error('MQTT Error:', err);
-      setIsConnected(false);
-    });
+    mqttClient.on('close', () => setIsConnected(false));
+    mqttClient.on('error', () => setIsConnected(false));
 
     setClient(mqttClient);
 
@@ -105,317 +97,506 @@ export default function AirQualityDashboard() {
     };
   }, []);
 
-  // Fungsi mengirim perintah kontrol kipas ke ESP32
-  const sendControlCommand = (auto: boolean, fanOn: boolean) => {
+  const handleFanControl = (auto: boolean, on: boolean) => {
     if (client && isConnected) {
-      const payload = JSON.stringify({
-        mode: auto ? 'AUTO' : 'MANUAL',
-        fan: fanOn ? 'ON' : 'OFF',
-      });
-      client.publish(TOPIC_CONTROL, payload);
+      client.publish(
+        TOPIC_CONTROL,
+        JSON.stringify({ mode: auto ? 'AUTO' : 'MANUAL', fan: on ? 'ON' : 'OFF' })
+      );
     }
   };
 
-  const handleModeToggle = (value: boolean) => {
-    setIsAutoMode(value);
-    sendControlCommand(value, manualFanState);
+  const getAirQualityStatus = () => {
+    const maxVal = Math.max(sensorData.co_raw / 10, sensorData.pm25, sensorData.flammable / 5);
+    if (maxVal > 150) return { label: 'Bahaya', color: '#EF4444', desc: 'Segera nyalakan exhaust fan', progress: 0.9 };
+    if (maxVal > 80) return { label: 'Sedang', color: '#F59E0B', desc: 'Udara sedikit tercemar', progress: 0.6 };
+    return { label: 'Aman', color: '#262345', desc: 'Kualitas udara baik', progress: 0.35 };
   };
 
-  const handleFanToggle = (value: boolean) => {
-    setManualFanState(value);
-    sendControlCommand(isAutoMode, value);
-  };
+  const aq = getAirQualityStatus();
 
-  // Status bahaya berdasarkan ambang batas CO Raw (sesuaikan dengan kalibrasi Anda)
-  const isDanger = sensorData.co_raw > 1500;
+  const gaugeSize = 105;
+  const strokeWidth = 10;
+  const radius = (gaugeSize - strokeWidth) / 2;
+  const circumference = 2 * Math.PI * radius;
+  const strokeDashoffset = circumference - aq.progress * circumference;
 
   return (
-    <SafeAreaView style={styles.container}>
+    <View style={styles.container}>
       <StatusBar barStyle="light-content" />
-      <ScrollView contentContainerStyle={styles.scrollContent}>
-        
-        {/* Header & Status Koneksi */}
-        <View style={styles.header}>
-          <View>
-            <Text style={styles.title}>Workshop Air Monitor</Text>
-            <Text style={styles.subtitle}>Sistem Monitoring & Kontrol IoT</Text>
-          </View>
-          <View
-            style={[
-              styles.badge,
-              { backgroundColor: isConnected ? '#064E3B' : '#7F1D1D' },
-            ]}
-          >
-            {isConnected ? (
-              <Wifi size={16} color="#34D399" />
-            ) : (
-              <WifiOff size={16} color="#F87171" />
-            )}
-            <Text
-              style={[
-                styles.badgeText,
-                { color: isConnected ? '#34D399' : '#F87171' },
-              ]}
-            >
-              {isConnected ? 'LIVE' : 'OFFLINE'}
-            </Text>
-          </View>
-        </View>
 
-        {/* Banner Status Udara */}
-        <View
-          style={[
-            styles.statusBanner,
-            {
-              backgroundColor: isDanger ? '#7F1D1D' : '#065F46',
-              borderColor: isDanger ? '#EF4444' : '#10B981',
-            },
-          ]}
-        >
-          <AlertTriangle size={28} color="#FFFFFF" />
-          <View style={styles.statusTextContainer}>
-            <Text style={styles.statusTitle}>
-              {isDanger ? 'PERINGATAN: KUALITAS UDARA BURUK' : 'KUALITAS UDARA AMAN'}
-            </Text>
-            <Text style={styles.statusDesc}>
-              {isDanger
-                ? 'Kadar gas CO melebihi batas! Exhaust fan aktif.'
-                : 'Parameter gas & suhu berada dalam batas normal.'}
-            </Text>
-          </View>
-        </View>
+      <LinearGradient colors={['#9A8ADD', '#7667BC', '#101A3B']} locations={[0, 0.48, 1]} style={StyleSheet.absoluteFill} />
 
-        {/* Grid Kartu Sensor Utama */}
-        <Text style={styles.sectionTitle}>Pembacaan Sensor Real-Time</Text>
-        <View style={styles.grid}>
-          {/* Kartu Gas CO (MQ-7) */}
-          <View style={styles.card}>
-            <View style={styles.cardHeader}>
-              <Wind size={20} color="#38BDF8" />
-              <Text style={styles.cardLabel}>Gas CO (MQ-7)</Text>
-            </View>
-            <Text style={styles.cardValue}>{sensorData.co_raw}</Text>
-            <Text style={styles.cardUnit}>ADC ({sensorData.co_volt.toFixed(2)} V)</Text>
-          </View>
-
-          {/* Kartu Suhu (DHT) */}
-          <View style={styles.card}>
-            <View style={styles.cardHeader}>
-              <Thermometer size={20} color="#FB923C" />
-              <Text style={styles.cardLabel}>Suhu Ruang</Text>
-            </View>
-            <Text style={styles.cardValue}>{sensorData.temperature.toFixed(1)}°C</Text>
-            <Text style={styles.cardUnit}>Celcius</Text>
-          </View>
-
-          {/* Kartu Kelembapan (DHT) */}
-          <View style={styles.card}>
-            <View style={styles.cardHeader}>
-              <Droplets size={20} color="#60A5FA" />
-              <Text style={styles.cardLabel}>Kelembapan</Text>
-            </View>
-            <Text style={styles.cardValue}>{sensorData.humidity.toFixed(0)}%</Text>
-            <Text style={styles.cardUnit}>Relatif (RH)</Text>
-          </View>
-
-          {/* Kartu Placeholder Sensor Berikutnya (MQ-135 / ZH03) */}
-          <View style={styles.card}>
-            <View style={styles.cardHeader}>
-              <Activity size={20} color="#A78BFA" />
-              <Text style={styles.cardLabel}>Device ID</Text>
-            </View>
-            <Text style={[styles.cardValue, { fontSize: 16, marginTop: 8 }]}>
-              {sensorData.device}
-            </Text>
-            <Text style={styles.cardUnit}>ESP32 Node</Text>
-          </View>
-        </View>
-
-        {/* Panel Kontrol Exhaust Fan */}
-        <Text style={styles.sectionTitle}>Kontrol Aktuator (Exhaust Fan)</Text>
-        <View style={styles.controlCard}>
-          <View style={styles.controlRow}>
-            <View style={styles.controlInfo}>
-              <Fan size={24} color="#38BDF8" />
-              <View style={{ marginLeft: 12 }}>
-                <Text style={styles.controlTitle}>Mode Otomatis (Sensor)</Text>
-                <Text style={styles.controlSub}>
-                  Kipas menyala otomatis saat gas terdeteksi
-                </Text>
+      <SafeAreaView style={{ flex: 1 }}>
+        <ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
+          
+          {/* Header */}
+          <View style={styles.header}>
+            <View>
+              <View style={styles.liveContainer}>
+                <Text style={styles.liveText}>LIVE</Text>
+                <View style={[styles.dot, { backgroundColor: isConnected ? '#10B981' : '#EF4444' }]} />
               </View>
+              <Text style={styles.appName}>Workshop air monitor</Text>
+              <Text style={styles.dateText}>Tuesday, October 26</Text>
             </View>
-            <Switch
-              value={isAutoMode}
-              onValueChange={handleModeToggle}
-              trackColor={{ false: '#334155', true: '#0284C7' }}
-              thumbColor="#F8FAFC"
-            />
+            <TouchableOpacity style={styles.notificationBtn}>
+              <Bell size={24} color="#FFF" />
+              <View style={styles.notificationDot} />
+            </TouchableOpacity>
           </View>
 
-          <View style={styles.divider} />
+          {/* Section: Pembacaan Real-Time */}
+          <Text style={styles.sectionTitle}>Pembacaan Real-Time</Text>
 
-          <View style={[styles.controlRow, { opacity: isAutoMode ? 0.5 : 1 }]}>
-            <View style={styles.controlInfo}>
-              <View style={{ marginLeft: 36 }}>
-                <Text style={styles.controlTitle}>Sakelar Manual Kipas</Text>
-                <Text style={styles.controlSub}>
-                  {isAutoMode
-                    ? 'Matikan Mode Otomatis untuk kontrol manual'
-                    : manualFanState
-                    ? 'Status Kipas: MENYALA'
-                    : 'Status Kipas: MATI'}
-                </Text>
+          <View style={styles.realTimeContainer}>
+            {/* Kartu Utama: Gauge Kualitas Udara */}
+            <LinearGradient colors={['#F9F7FF', '#E6E1FA']} style={styles.mainGaugeCard}>
+              <View style={styles.gaugeWrapper}>
+                <Svg width={gaugeSize} height={gaugeSize}>
+                  <Defs>
+                    <SvgGradient id="gaugeGrad" x1="0" y1="0" x2="1" y2="1">
+                      <Stop offset="0%" stopColor={aq.color} />
+                      <Stop offset="100%" stopColor="#8B5CF6" />
+                    </SvgGradient>
+                  </Defs>
+                  <Circle
+                    cx={gaugeSize / 2}
+                    cy={gaugeSize / 2}
+                    r={radius}
+                    stroke="rgba(255, 255, 255, 0.1)"
+                    strokeWidth={strokeWidth}
+                    fill="none"
+                  />
+                  <Circle
+                    cx={gaugeSize / 2}
+                    cy={gaugeSize / 2}
+                    r={radius}
+                    stroke="url(#gaugeGrad)"
+                    strokeWidth={strokeWidth}
+                    strokeDasharray={circumference}
+                    strokeDashoffset={strokeDashoffset}
+                    strokeLinecap="round"
+                    fill="none"
+                    transform={`rotate(-90 ${gaugeSize / 2} ${gaugeSize / 2})`}
+                  />
+                </Svg>
+              <View style={[StyleSheet.absoluteFill, styles.gaugeInnerContent]}>
+                  <CircleGauge size={40} color="#7563B8" strokeWidth={1.8} />
+                </View>
               </View>
-            </View>
-            <Switch
-              disabled={isAutoMode}
-              value={manualFanState}
-              onValueChange={handleFanToggle}
-              trackColor={{ false: '#334155', true: '#10B981' }}
-              thumbColor="#F8FAFC"
-            />
-          </View>
-        </View>
+              <Text style={[styles.aqStatus, { color: aq.color }]}>{aq.label}</Text>
+              <Text style={styles.aqSubtitle}>{aq.desc}</Text>
+            </LinearGradient>
 
-      </ScrollView>
-    </SafeAreaView>
+            {/* Kolom Kanan: Gas CO & PM2.5 */}
+            <View style={styles.rightCardsCol}>
+              <LinearGradient colors={['#FFFFFF', '#F0EDFA']} style={styles.smallCard}>
+                <View style={styles.cardTopRow}>
+                  <Text style={styles.cardTitle}>Gas CO</Text>
+                  <Wind size={23} color="#7968BD" strokeWidth={2.2} />
+                </View>
+                <View style={styles.cardBottomRow}>
+                  <Text style={styles.cardValue}>{sensorData.co_raw}</Text>
+                  <Text style={styles.cardUnit}>ppm</Text>
+                </View>
+              </LinearGradient>
+
+              <LinearGradient colors={['#FFFFFF', '#F0EDFA']} style={styles.smallCard}>
+                <View style={styles.cardTopRow}>
+                  <Text style={styles.cardTitle}>Partikel PM2.5</Text>
+                  <Activity size={23} color="#7968BD" strokeWidth={2.2} />
+                </View>
+                <View style={styles.cardBottomRow}>
+                  <Text style={styles.cardValue}>{sensorData.pm25}</Text>
+                  <Text style={styles.cardUnit}>µg/m³</Text>
+                </View>
+              </LinearGradient>
+            </View>
+          </View>
+
+          {/* Section: ESP32 Control & Suhu */}
+          <View style={styles.espCardContainer}>
+            <LinearGradient colors={['#102143', '#0B1835']} style={styles.espCard}>
+              <View style={styles.espCardHeader}>
+                <Text style={styles.espTitle}>ESP32-Workshop air monitor</Text>
+                <View style={styles.wifiBadge}>
+                  {isConnected ? <Wifi size={14} color="#34D399" /> : <WifiOff size={14} color="#EF4444" />}
+                </View>
+              </View>
+
+              <View style={styles.tempRow}>
+                <View style={styles.tempValueContainer}>
+                  <Text style={styles.tempValue}>{sensorData.temperature.toFixed(1)}</Text>
+                  <Text style={styles.tempDegree}>°C</Text>
+                </View>
+                <View style={styles.tempLabelContainer}>
+                  <Text style={styles.tempLabel}>Suhu Ruang</Text>
+                  <View style={styles.tempUnderline} />
+                </View>
+              </View>
+
+              <View style={styles.divider} />
+
+              <View style={styles.fanControlRow}>
+                <View>
+                  <Text style={styles.fanLabel}>EXHAUST FAN</Text>
+                  <Text style={styles.fanSub}>{isAutoMode ? 'Mode: Otomatis' : 'Mode: Manual (Mati/Hidup)'}</Text>
+                </View>
+                <View style={styles.switchWrapper}>
+                  <Text style={styles.switchLabel}>{isAutoMode ? 'Otomatis' : 'Manual'}</Text>
+                  <Switch
+                    value={isAutoMode}
+                    onValueChange={(val) => {
+                      setIsAutoMode(val);
+                      handleFanControl(val, fanState);
+                    }}
+                    trackColor={{ false: '#334155', true: '#8B5CF6' }}
+                    thumbColor="#FFF"
+                  />
+                </View>
+              </View>
+            </LinearGradient>
+          </View>
+
+          {/* Section: Sensor Lainnya */}
+          <Text style={styles.sectionTitle}>Sensor lainnya</Text>
+          <View style={styles.otherSensorsGrid}>
+            <LinearGradient colors={['rgba(18, 35, 69, 0.92)', 'rgba(12, 27, 57, 0.98)']} style={styles.otherSensorCard}>
+              <Droplets size={26} color="#60A5FA" />
+              <Text style={styles.otherSensorVal}>{sensorData.humidity}%</Text>
+              <Text style={styles.otherSensorName}>Kelembapan</Text>
+            </LinearGradient>
+
+            <LinearGradient colors={['rgba(18, 35, 69, 0.92)', 'rgba(12, 27, 57, 0.98)']} style={styles.otherSensorCard}>
+              <BrainCircuit size={26} color="#B59AEF" />
+              <Text style={styles.otherSensorVal}>{sensorData.alcohol} ppm</Text>
+              <Text style={styles.otherSensorName}>Alkohol</Text>
+            </LinearGradient>
+
+            <LinearGradient colors={['rgba(18, 35, 69, 0.92)', 'rgba(12, 27, 57, 0.98)']} style={styles.otherSensorCard}>
+              <Flame size={26} color="#B59AEF" />
+              <Text style={styles.otherSensorVal}>{sensorData.flammable} ppm</Text>
+              <Text style={styles.otherSensorName}>Flammable</Text>
+            </LinearGradient>
+          </View>
+
+        </ScrollView>
+      </SafeAreaView>
+
+      {/* Bottom Tab Navigation */}
+      <View style={styles.bottomTabContainer}>
+        <TouchableOpacity style={styles.tabItem} onPress={() => setActiveTab('home')}>
+          <Star size={22} fill={activeTab === 'home' ? '#B59AEF' : 'transparent'} color={activeTab === 'home' ? '#B59AEF' : '#9BA9C4'} />
+          <Text style={[styles.tabText, { color: activeTab === 'home' ? '#B59AEF' : '#9BA9C4' }]}>Home</Text>
+        </TouchableOpacity>
+
+        <TouchableOpacity style={styles.tabItem} onPress={() => setActiveTab('sensor')}>
+          <Cpu size={22} color={activeTab === 'sensor' ? '#B59AEF' : '#9BA9C4'} />
+          <Text style={[styles.tabText, { color: activeTab === 'sensor' ? '#B59AEF' : '#9BA9C4' }]}>Sensor</Text>
+        </TouchableOpacity>
+
+        <TouchableOpacity style={styles.tabItem} onPress={() => setActiveTab('riwayat')}>
+          <Archive size={22} color={activeTab === 'riwayat' ? '#B59AEF' : '#9BA9C4'} />
+          <Text style={[styles.tabText, { color: activeTab === 'riwayat' ? '#B59AEF' : '#9BA9C4' }]}>Riwayat</Text>
+        </TouchableOpacity>
+
+        <TouchableOpacity style={styles.tabItem} onPress={() => setActiveTab('notifikasi')}>
+          <BellRing size={22} color={activeTab === 'notifikasi' ? '#B59AEF' : '#9BA9C4'} />
+          <Text style={[styles.tabText, { color: activeTab === 'notifikasi' ? '#B59AEF' : '#9BA9C4' }]}>Notifikasi</Text>
+        </TouchableOpacity>
+
+        <TouchableOpacity style={styles.tabItem} onPress={() => setActiveTab('pengaturan')}>
+          <UserRound size={22} color={activeTab === 'pengaturan' ? '#B59AEF' : '#9BA9C4'} />
+          <Text style={[styles.tabText, { color: activeTab === 'pengaturan' ? '#B59AEF' : '#9BA9C4' }]}>Pengaturan</Text>
+        </TouchableOpacity>
+      </View>
+    </View>
   );
 }
 
 const styles = StyleSheet.create({
   container: {
     flex: 1,
-    backgroundColor: '#0F172A',
+    backgroundColor: '#101A3B',
   },
   scrollContent: {
-    padding: 20,
-    paddingBottom: 40,
+    paddingHorizontal: 20,
+    paddingTop: 15,
+    paddingBottom: 110,
   },
   header: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    marginBottom: 20,
-    marginTop: 10,
+    marginBottom: 25,
   },
-  title: {
-    fontSize: 22,
-    fontWeight: 'bold',
-    color: '#F8FAFC',
-  },
-  subtitle: {
-    fontSize: 13,
-    color: '#94A3B8',
-    marginTop: 2,
-  },
-  badge: {
+  liveContainer: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: 20,
     gap: 6,
   },
-  badgeText: {
-    fontSize: 12,
-    fontWeight: 'bold',
+  liveText: {
+    fontSize: 26,
+    fontWeight: '800',
+    color: '#FFF',
+    letterSpacing: 1.2,
   },
-  statusBanner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    padding: 16,
-    borderRadius: 12,
-    borderWidth: 1,
-    marginBottom: 24,
-    gap: 14,
-  },
-  statusTextContainer: {
-    flex: 1,
-  },
-  statusTitle: {
-    color: '#FFFFFF',
-    fontWeight: 'bold',
-    fontSize: 14,
-  },
-  statusDesc: {
-    color: '#E2E8F0',
-    fontSize: 12,
+  dot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
     marginTop: 2,
+  },
+  appName: {
+    fontSize: 16,
+    fontWeight: '500',
+    color: '#E0DBFF',
+    marginTop: 4,
+  },
+  dateText: {
+    fontSize: 12,
+    color: '#9E94D6',
+    marginTop: 2,
+  },
+  notificationBtn: {
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    backgroundColor: 'rgba(255, 255, 255, 0.1)',
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  notificationDot: {
+    position: 'absolute',
+    top: 12,
+    right: 12,
+    width: 7,
+    height: 7,
+    borderRadius: 3.5,
+    backgroundColor: '#EF4444',
   },
   sectionTitle: {
     fontSize: 16,
-    fontWeight: '600',
-    color: '#E2E8F0',
-    marginBottom: 12,
+    fontWeight: '700',
+    color: '#FFF',
+    marginBottom: 14,
+    marginTop: 5,
   },
-  grid: {
+  realTimeContainer: {
     flexDirection: 'row',
-    flexWrap: 'wrap',
-    justifyContent: 'space-between',
     gap: 12,
     marginBottom: 24,
   },
-  card: {
-    width: '48%',
-    backgroundColor: '#1E293B',
+  mainGaugeCard: {
+    flex: 1,
+    borderRadius: 20,
     padding: 16,
-    borderRadius: 14,
-    borderWidth: 1,
-    borderColor: '#334155',
-  },
-  cardHeader: {
-    flexDirection: 'row',
     alignItems: 'center',
-    gap: 8,
-    marginBottom: 10,
+    justifyContent: 'center',
+    borderWidth: 1,
+    borderColor: 'rgba(74, 60, 122, 0.12)',
   },
-  cardLabel: {
-    color: '#94A3B8',
-    fontSize: 13,
-    fontWeight: '500',
+  gaugeWrapper: {
+    width: 105,
+    height: 105,
+    justifyContent: 'center',
+    alignItems: 'center',
+    marginBottom: 12,
   },
-  cardValue: {
-    color: '#F8FAFC',
-    fontSize: 26,
-    fontWeight: 'bold',
+  gaugeInnerContent: {
+    justifyContent: 'center',
+    alignItems: 'center',
   },
-  cardUnit: {
-    color: '#64748B',
-    fontSize: 12,
+  aqStatus: {
+    fontSize: 18,
+    fontWeight: '700',
     marginTop: 4,
   },
-  controlCard: {
-    backgroundColor: '#1E293B',
-    padding: 16,
-    borderRadius: 14,
-    borderWidth: 1,
-    borderColor: '#334155',
+  aqSubtitle: {
+    fontSize: 11,
+    color: '#514D6C',
+    marginTop: 2,
+    textAlign: 'center',
   },
-  controlRow: {
+  rightCardsCol: {
+    width: '45%',
+    gap: 12,
+  },
+  smallCard: {
+    flex: 1,
+    borderRadius: 16,
+    padding: 14,
+    justifyContent: 'space-between',
+    borderWidth: 1,
+    borderColor: 'rgba(74, 60, 122, 0.1)',
+  },
+  cardTopRow: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    paddingVertical: 8,
   },
-  controlInfo: {
+  cardTitle: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: '#292644',
+  },
+  cardBottomRow: {
+    flexDirection: 'row',
+    alignItems: 'baseline',
+    gap: 4,
+    marginTop: 8,
+  },
+  cardValue: {
+    fontSize: 22,
+    fontWeight: '700',
+    color: '#282443',
+  },
+  cardUnit: {
+    fontSize: 11,
+    color: '#68637F',
+  },
+  espCardContainer: {
+    marginBottom: 24,
+  },
+  espCard: {
+    borderRadius: 20,
+    padding: 18,
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.1)',
+  },
+  espCardHeader: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: 14,
+  },
+  espTitle: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: '#B0A8DE',
+  },
+  wifiBadge: {
+    padding: 4,
+    borderRadius: 6,
+    backgroundColor: 'rgba(255, 255, 255, 0.08)',
+  },
+  tempRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    flex: 1,
-    paddingRight: 10,
+    gap: 16,
+    marginBottom: 14,
   },
-  controlTitle: {
-    color: '#F8FAFC',
-    fontSize: 15,
+  tempValueContainer: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+  },
+  tempValue: {
+    fontSize: 38,
+    fontWeight: '800',
+    color: '#FFF',
+    letterSpacing: -1,
+  },
+  tempDegree: {
+    fontSize: 18,
+    fontWeight: '700',
+    color: '#FFF',
+    marginTop: 4,
+  },
+  tempLabelContainer: {
+    justifyContent: 'center',
+  },
+  tempLabel: {
+    fontSize: 14,
     fontWeight: '600',
+    color: '#FFF',
   },
-  controlSub: {
-    color: '#94A3B8',
-    fontSize: 12,
-    marginTop: 2,
+  tempUnderline: {
+    height: 2,
+    backgroundColor: '#A88CE3',
+    marginTop: 4,
+    borderRadius: 1,
+    width: 65,
   },
   divider: {
     height: 1,
-    backgroundColor: '#334155',
+    backgroundColor: 'rgba(255, 255, 255, 0.1)',
     marginVertical: 10,
+  },
+  fanControlRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginTop: 4,
+  },
+  fanLabel: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: '#D1C4E9',
+    letterSpacing: 0.8,
+  },
+  fanSub: {
+    fontSize: 10,
+    color: '#9E94D6',
+    marginTop: 2,
+  },
+  switchWrapper: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  switchLabel: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: '#B0A8DE',
+  },
+  otherSensorsGrid: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  otherSensorCard: {
+    flex: 1,
+    borderRadius: 16,
+    paddingVertical: 16,
+    paddingHorizontal: 8,
+    alignItems: 'center',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.08)',
+  },
+  otherSensorVal: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: '#FFF',
+    marginTop: 8,
+    marginBottom: 2,
+  },
+  otherSensorName: {
+    fontSize: 10,
+    color: '#B0A8DE',
+  },
+  bottomTabContainer: {
+    position: 'absolute',
+    bottom: 0,
+    left: 0,
+    right: 0,
+    height: 80,
+    backgroundColor: '#0B1733',
+    borderTopWidth: 1,
+    borderTopColor: 'rgba(167, 144, 221, 0.24)',
+    flexDirection: 'row',
+    justifyContent: 'space-around',
+    alignItems: 'center',
+    paddingBottom: 15,
+  },
+  tabItem: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: 6,
+  },
+  tabText: {
+    fontSize: 10,
+    fontWeight: '500',
+    marginTop: 4,
   },
 });

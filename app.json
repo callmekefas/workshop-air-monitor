@@ -20,7 +20,7 @@
       "predictiveBackGestureEnabled": false
     },
     "web": {
-      "output": "server",
+      "output": "single-server",
       "favicon": "./assets/images/favicon.png"
     },
     "plugins": [
