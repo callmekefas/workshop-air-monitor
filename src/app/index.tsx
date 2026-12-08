@@ -3,7 +3,7 @@ import process from 'process';
 global.Buffer = Buffer;
 global.process = process;
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   StyleSheet,
   Text,
@@ -17,6 +17,8 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { LinearGradient } from 'expo-linear-gradient';
 import Svg, { Circle, Defs, LinearGradient as SvgGradient, Stop } from 'react-native-svg';
 import mqtt, { MqttClient } from 'mqtt';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import SensorRegistry, { BUILT_IN_SENSORS, type SensorDefinition } from '@/components/SensorRegistry';
 import {
   Bell,
   Wind,
@@ -26,15 +28,21 @@ import {
   BrainCircuit,
   Wifi,
   WifiOff,
+  Sun,
+  Cloud,
+  CloudSun,
+  CloudRain,
+  CloudDrizzle,
+  CloudLightning,
+  CloudSnow,
   Star,
   Cpu,
   Archive,
-  BellRing,
-  UserRound,
+  Settings,
   CircleGauge,
 } from 'lucide-react-native';
 
-interface SensorData {
+interface SensorData extends Record<string, number> {
   co_raw: number;
   pm25: number;
   temperature: number;
@@ -43,9 +51,50 @@ interface SensorData {
   flammable: number;
 }
 
+interface CurrentWeather {
+  temperature_2m: number;
+  weather_code: number;
+  is_day: number;
+}
+
+function getWeatherDescription(code: number) {
+  if (code === 0) return 'Cerah';
+  if (code <= 3) return code === 1 ? 'Cerah berawan' : 'Berawan';
+  if (code === 45 || code === 48) return 'Berkabut';
+  if (code <= 57) return 'Gerimis';
+  if (code <= 67 || (code >= 80 && code <= 82)) return 'Hujan';
+  if (code <= 77 || code === 85 || code === 86) return 'Bersalju';
+  if (code >= 95) return 'Badai petir';
+  return 'Cuaca berubah';
+}
+
+function WeatherIcon({ code, isDay }: { code: number; isDay: boolean }) {
+  const Icon = code === 0
+    ? isDay ? Sun : Cloud
+    : code <= 3
+      ? CloudSun
+      : code === 45 || code === 48
+        ? Cloud
+        : code <= 57
+          ? CloudDrizzle
+          : code <= 67 || (code >= 80 && code <= 82)
+            ? CloudRain
+            : code <= 77 || code === 85 || code === 86
+              ? CloudSnow
+              : code >= 95
+                ? CloudLightning
+                : Cloud;
+
+  return <Icon size={26} color="#C6B0FF" strokeWidth={1.8} />;
+}
+
 export default function AirQualityDashboard() {
   const [client, setClient] = useState<MqttClient | null>(null);
   const [isConnected, setIsConnected] = useState<boolean>(false);
+  const [weather, setWeather] = useState<CurrentWeather | null>(null);
+  const [weatherStatus, setWeatherStatus] = useState('Memuat cuaca…');
+  const [customSensors, setCustomSensors] = useState<SensorDefinition[]>([]);
+  const [sensorRegistryLoaded, setSensorRegistryLoaded] = useState(false);
 
   const [sensorData, setSensorData] = useState<SensorData>({
     co_raw: 120,
@@ -55,10 +104,12 @@ export default function AirQualityDashboard() {
     alcohol: 45,
     flammable: 30,
   });
+  const [receivedSensorKeys, setReceivedSensorKeys] = useState<Record<string, boolean>>({});
 
   const [isAutoMode, setIsAutoMode] = useState<boolean>(true);
   const [fanState, setFanState] = useState<boolean>(false);
-  const [activeTab, setActiveTab] = useState<'home' | 'sensor' | 'riwayat' | 'notifikasi' | 'pengaturan'>('home');
+  const [activeTab, setActiveTab] = useState<'home' | 'sensor' | 'riwayat' | 'pengaturan'>('home');
+  const previousThresholdAlerts = useRef<Record<string, boolean>>({});
 
   const TOPIC_SENSOR = 'workshop/fab/air_quality';
   const TOPIC_CONTROL = 'workshop/fab/exhaust_control';
@@ -79,8 +130,17 @@ export default function AirQualityDashboard() {
     mqttClient.on('message', (topic, message) => {
       if (topic === TOPIC_SENSOR) {
         try {
-          const parsed = JSON.parse(message.toString());
-          setSensorData((prev) => ({ ...prev, ...parsed }));
+          const parsed: Record<string, unknown> = JSON.parse(message.toString());
+          const numericReadings = Object.fromEntries(
+            Object.entries(parsed).filter(
+              (entry): entry is [string, number] => typeof entry[1] === 'number' && Number.isFinite(entry[1])
+            )
+          );
+          setSensorData((prev) => ({ ...prev, ...numericReadings }));
+          setReceivedSensorKeys((prev) => ({
+            ...prev,
+            ...Object.fromEntries(Object.keys(numericReadings).map((key) => [key, true])),
+          }));
         } catch (error) {
           console.error('Error parsing JSON:', error);
         }
@@ -97,6 +157,63 @@ export default function AirQualityDashboard() {
     };
   }, []);
 
+  useEffect(() => {
+    let isActive = true;
+    AsyncStorage.getItem('@workshop-air-monitor/sensors')
+      .then((storedSensors) => {
+        if (!isActive || !storedSensors) return;
+        const parsed: unknown = JSON.parse(storedSensors);
+        if (Array.isArray(parsed)) setCustomSensors(parsed as SensorDefinition[]);
+      })
+      .catch((error) => console.error('Gagal memuat daftar sensor:', error))
+      .finally(() => {
+        if (isActive) setSensorRegistryLoaded(true);
+      });
+
+    return () => {
+      isActive = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (sensorRegistryLoaded) {
+      AsyncStorage.setItem('@workshop-air-monitor/sensors', JSON.stringify(customSensors)).catch((error) =>
+        console.error('Gagal menyimpan daftar sensor:', error)
+      );
+    }
+  }, [customSensors, sensorRegistryLoaded]);
+
+  useEffect(() => {
+    let isActive = true;
+
+    const loadWeather = async () => {
+      try {
+        const response = await fetch(
+          'https://api.open-meteo.com/v1/forecast?latitude=1.4748&longitude=124.8421&current=temperature_2m,weather_code,is_day&timezone=Asia%2FMakassar'
+        );
+        if (!response.ok) throw new Error(`Weather request failed: ${response.status}`);
+
+        const data = await response.json();
+        if (isActive && data.current) {
+          setWeather(data.current as CurrentWeather);
+        } else if (isActive) {
+          setWeatherStatus('Cuaca tidak tersedia');
+        }
+      } catch (error) {
+        console.error('Gagal mengambil cuaca Manado:', error);
+        if (isActive) setWeatherStatus('Cuaca tidak tersedia');
+      }
+    };
+
+    void loadWeather();
+    const refreshInterval = setInterval(loadWeather, 15 * 60 * 1000);
+
+    return () => {
+      isActive = false;
+      clearInterval(refreshInterval);
+    };
+  }, []);
+
   const handleFanControl = (auto: boolean, on: boolean) => {
     if (client && isConnected) {
       client.publish(
@@ -104,6 +221,35 @@ export default function AirQualityDashboard() {
         JSON.stringify({ mode: auto ? 'AUTO' : 'MANUAL', fan: on ? 'ON' : 'OFF' })
       );
     }
+  };
+
+  useEffect(() => {
+    if (!client || !isConnected || !isAutoMode) return;
+
+    const registeredSensors = [...BUILT_IN_SENSORS, ...customSensors];
+    for (const sensor of registeredSensors) {
+      if (sensor.threshold === null) continue;
+      const value = sensorData[sensor.key];
+      const exceeded = typeof value === 'number' && value > sensor.threshold;
+      const wasExceeded = previousThresholdAlerts.current[sensor.key] ?? false;
+
+      if (exceeded && !wasExceeded) {
+        client.publish(
+          TOPIC_CONTROL,
+          JSON.stringify({ mode: 'AUTO', fan: 'ON' })
+        );
+        setFanState(true);
+      }
+      previousThresholdAlerts.current[sensor.key] = exceeded;
+    }
+  }, [client, customSensors, isAutoMode, isConnected, sensorData]);
+
+  const addSensor = (sensor: SensorDefinition) => {
+    setCustomSensors((currentSensors) => [...currentSensors, sensor]);
+  };
+
+  const removeSensor = (key: string) => {
+    setCustomSensors((currentSensors) => currentSensors.filter((sensor) => sensor.key !== key));
   };
 
   const getAirQualityStatus = () => {
@@ -129,16 +275,36 @@ export default function AirQualityDashboard() {
 
       <SafeAreaView style={{ flex: 1 }}>
         <ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
+          {activeTab === 'sensor' ? (
+            <SensorRegistry
+              sensorData={sensorData}
+              receivedSensorKeys={receivedSensorKeys}
+              isConnected={isConnected}
+              customSensors={customSensors}
+              onAddSensor={addSensor}
+              onRemoveSensor={removeSensor}
+            />
+          ) : (
+          <>
           
           {/* Header */}
           <View style={styles.header}>
             <View>
               <View style={styles.liveContainer}>
+                <Text style={styles.appName}>Workshop air monitor</Text>
+              </View>
+              <View style={styles.liveContainer}>
                 <Text style={styles.liveText}>LIVE</Text>
                 <View style={[styles.dot, { backgroundColor: isConnected ? '#10B981' : '#EF4444' }]} />
               </View>
-              <Text style={styles.appName}>Workshop air monitor</Text>
-              <Text style={styles.dateText}>Tuesday, October 26</Text>
+              <Text style={styles.dateText}>
+                {new Date().toLocaleDateString('id-ID', {
+                  weekday: 'long',
+                  day: 'numeric',
+                  month: 'long',
+                  year: 'numeric',
+                })}
+              </Text>
             </View>
             <TouchableOpacity style={styles.notificationBtn}>
               <Bell size={24} color="#FFF" />
@@ -230,9 +396,22 @@ export default function AirQualityDashboard() {
                   <Text style={styles.tempValue}>{sensorData.temperature.toFixed(1)}</Text>
                   <Text style={styles.tempDegree}>°C</Text>
                 </View>
-                <View style={styles.tempLabelContainer}>
-                  <Text style={styles.tempLabel}>Suhu Ruang</Text>
-                  <View style={styles.tempUnderline} />
+                <View style={styles.weatherInfo}>
+                  <View style={styles.weatherIconBadge}>
+                    {weather ? (
+                      <WeatherIcon code={weather.weather_code} isDay={weather.is_day === 1} />
+                    ) : (
+                      <Cloud size={26} color="#C6B0FF" strokeWidth={1.8} />
+                    )}
+                  </View>
+                  <View style={styles.weatherText}>
+                    <Text style={styles.weatherCity}>Manado</Text>
+                    <Text style={styles.weatherCondition} numberOfLines={1}>
+                      {weather
+                        ? `${getWeatherDescription(weather.weather_code)} · ${Math.round(weather.temperature_2m)}°C`
+                        : weatherStatus}
+                    </Text>
+                  </View>
                 </View>
               </View>
 
@@ -280,7 +459,8 @@ export default function AirQualityDashboard() {
               <Text style={styles.otherSensorName}>Flammable</Text>
             </LinearGradient>
           </View>
-
+          </>
+          )}
         </ScrollView>
       </SafeAreaView>
 
@@ -301,13 +481,8 @@ export default function AirQualityDashboard() {
           <Text style={[styles.tabText, { color: activeTab === 'riwayat' ? '#B59AEF' : '#9BA9C4' }]}>Riwayat</Text>
         </TouchableOpacity>
 
-        <TouchableOpacity style={styles.tabItem} onPress={() => setActiveTab('notifikasi')}>
-          <BellRing size={22} color={activeTab === 'notifikasi' ? '#B59AEF' : '#9BA9C4'} />
-          <Text style={[styles.tabText, { color: activeTab === 'notifikasi' ? '#B59AEF' : '#9BA9C4' }]}>Notifikasi</Text>
-        </TouchableOpacity>
-
         <TouchableOpacity style={styles.tabItem} onPress={() => setActiveTab('pengaturan')}>
-          <UserRound size={22} color={activeTab === 'pengaturan' ? '#B59AEF' : '#9BA9C4'} />
+          <Settings size={22} color={activeTab === 'pengaturan' ? '#B59AEF' : '#9BA9C4'} />
           <Text style={[styles.tabText, { color: activeTab === 'pengaturan' ? '#B59AEF' : '#9BA9C4' }]}>Pengaturan</Text>
         </TouchableOpacity>
       </View>
@@ -337,10 +512,10 @@ const styles = StyleSheet.create({
     gap: 6,
   },
   liveText: {
-    fontSize: 26,
+    fontSize: 14,
     fontWeight: '800',
     color: '#FFF',
-    letterSpacing: 1.2,
+    letterSpacing: 0.8,
   },
   dot: {
     width: 8,
@@ -349,15 +524,16 @@ const styles = StyleSheet.create({
     marginTop: 2,
   },
   appName: {
-    fontSize: 16,
-    fontWeight: '500',
-    color: '#E0DBFF',
-    marginTop: 4,
+    fontSize: 26,
+    fontWeight: '700',
+    color: '#FFF',
   },
   dateText: {
-    fontSize: 12,
-    color: '#9E94D6',
-    marginTop: 2,
+    fontSize: 15,
+    fontWeight: '600',
+    color: '#F1EDFF',
+    marginTop: 5,
+    letterSpacing: 0.2,
   },
   notificationBtn: {
     width: 44,
@@ -484,8 +660,9 @@ const styles = StyleSheet.create({
   tempRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 16,
-    marginBottom: 14,
+    gap: 80,
+    marginBottom: 10,
+    marginLeft: 10,
   },
   tempValueContainer: {
     flexDirection: 'row',
@@ -503,20 +680,36 @@ const styles = StyleSheet.create({
     color: '#FFF',
     marginTop: 4,
   },
-  tempLabelContainer: {
+  weatherInfo: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 9,
+    marginLeft: 4,
+    minWidth: 0,
+  },
+  weatherIconBadge: {
+    width: 44,
+    height: 44,
+    borderRadius: 14,
+    backgroundColor: 'rgba(181, 154, 239, 0.16)',
+    alignItems: 'center',
     justifyContent: 'center',
   },
-  tempLabel: {
+  weatherText: {
+    flex: 1,
+    minWidth: 0,
+    justifyContent: 'center',
+  },
+  weatherCity: {
     fontSize: 14,
-    fontWeight: '600',
+    fontWeight: '700',
     color: '#FFF',
   },
-  tempUnderline: {
-    height: 2,
-    backgroundColor: '#A88CE3',
-    marginTop: 4,
-    borderRadius: 1,
-    width: 65,
+  weatherCondition: {
+    fontSize: 11,
+    color: '#D8D0F1',
+    marginTop: 3,
   },
   divider: {
     height: 1,
