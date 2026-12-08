@@ -19,6 +19,7 @@ import Svg, { Circle, Defs, LinearGradient as SvgGradient, Stop } from 'react-na
 import mqtt, { MqttClient } from 'mqtt';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import SensorRegistry, { BUILT_IN_SENSORS, type SensorDefinition } from '@/components/SensorRegistry';
+import HistoryDashboard, { type HistoryRecord } from '@/components/HistoryDashboard';
 import {
   Bell,
   Wind,
@@ -95,6 +96,8 @@ export default function AirQualityDashboard() {
   const [weatherStatus, setWeatherStatus] = useState('Memuat cuaca…');
   const [customSensors, setCustomSensors] = useState<SensorDefinition[]>([]);
   const [sensorRegistryLoaded, setSensorRegistryLoaded] = useState(false);
+  const [historyRecords, setHistoryRecords] = useState<HistoryRecord[]>([]);
+  const [historyLoaded, setHistoryLoaded] = useState(false);
 
   const [sensorData, setSensorData] = useState<SensorData>({
     co_raw: 120,
@@ -110,6 +113,7 @@ export default function AirQualityDashboard() {
   const [fanState, setFanState] = useState<boolean>(false);
   const [activeTab, setActiveTab] = useState<'home' | 'sensor' | 'riwayat' | 'pengaturan'>('home');
   const previousThresholdAlerts = useRef<Record<string, boolean>>({});
+  const lastHistoryRecordAt = useRef(0);
 
   const TOPIC_SENSOR = 'workshop/fab/air_quality';
   const TOPIC_CONTROL = 'workshop/fab/exhaust_control';
@@ -141,6 +145,14 @@ export default function AirQualityDashboard() {
             ...prev,
             ...Object.fromEntries(Object.keys(numericReadings).map((key) => [key, true])),
           }));
+          const now = Date.now();
+          if (Object.keys(numericReadings).length > 0 && now - lastHistoryRecordAt.current >= 5 * 60 * 1000) {
+            lastHistoryRecordAt.current = now;
+            setHistoryRecords((previousRecords) => [
+              { timestamp: new Date(now).toISOString(), readings: numericReadings },
+              ...previousRecords,
+            ].slice(0, 9000));
+          }
         } catch (error) {
           console.error('Error parsing JSON:', error);
         }
@@ -156,6 +168,53 @@ export default function AirQualityDashboard() {
       mqttClient.end();
     };
   }, []);
+
+  useEffect(() => {
+    let isActive = true;
+    AsyncStorage.getItem('@workshop-air-monitor/history')
+      .then((storedRecords) => {
+        if (!isActive || !storedRecords) return;
+        const parsed: unknown = JSON.parse(storedRecords);
+        if (Array.isArray(parsed)) {
+          const validRecords = parsed.filter(
+            (record): record is HistoryRecord =>
+              typeof record?.timestamp === 'string' &&
+              Number.isFinite(new Date(record.timestamp).getTime()) &&
+              record.readings !== null &&
+              typeof record.readings === 'object'
+          );
+          setHistoryRecords((currentRecords) => {
+            const mergedRecords = new Map(
+              [...currentRecords, ...validRecords].map((record) => [record.timestamp, record])
+            );
+            return [...mergedRecords.values()]
+              .sort((first, second) => new Date(second.timestamp).getTime() - new Date(first.timestamp).getTime())
+              .slice(0, 9000);
+          });
+          lastHistoryRecordAt.current = Math.max(
+            lastHistoryRecordAt.current,
+            ...validRecords.map((record) => new Date(record.timestamp).getTime()),
+            0
+          );
+        }
+      })
+      .catch((error) => console.error('Gagal memuat riwayat sensor:', error))
+      .finally(() => {
+        if (isActive) setHistoryLoaded(true);
+      });
+
+    return () => {
+      isActive = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (historyLoaded) {
+      AsyncStorage.setItem('@workshop-air-monitor/history', JSON.stringify(historyRecords)).catch((error) =>
+        console.error('Gagal menyimpan riwayat sensor:', error)
+      );
+    }
+  }, [historyLoaded, historyRecords]);
 
   useEffect(() => {
     let isActive = true;
@@ -284,6 +343,8 @@ export default function AirQualityDashboard() {
               onAddSensor={addSensor}
               onRemoveSensor={removeSensor}
             />
+          ) : activeTab === 'riwayat' ? (
+            <HistoryDashboard records={historyRecords} customSensors={customSensors} />
           ) : (
           <>
           
